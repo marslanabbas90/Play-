@@ -1,0 +1,245 @@
+name: Play V4 ARM64 performance and GPU bridge
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build_v4:
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: '28.2.13676358'
+      CMAKE_VERSION: '3.31.1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+      - name: Install Android toolchain
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION"
+      - name: Build GPU-only Unity presentation bridge
+        run: |
+          mkdir -p artifacts-gpu
+          cat > v4-shared-gpu.cpp <<'CPP_V4'
+          // Android GLES3 GPU-only presentation bridge for Unity + Play!.
+          // No Unity headers needed for UnityRenderingEvent (Android calling convention).
+          #include <EGL/egl.h>
+          #include <GLES3/gl3.h>
+          #include <cstdint>
+          #include <mutex>
+          #define API extern "C" __attribute__((visibility("default")))
+          namespace {
+          std::mutex gate;
+          EGLDisplay display=EGL_NO_DISPLAY;
+          EGLContext unity=EGL_NO_CONTEXT;
+          bool active=false, failed=false;
+          GLuint staging=0, producerFbo=0, destination=0;
+          GLsync produced=nullptr, consumed=nullptr;
+          int dw=0,dh=0;
+          uint64_t copies=0;
+          struct Bindings {
+           GLint read=0,draw=0,tex=0,unpack=0;
+           GLboolean scissor=GL_FALSE;
+           Bindings(){glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);glGetIntegerv(GL_TEXTURE_BINDING_2D,&tex);glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&unpack);scissor=glIsEnabled(GL_SCISSOR_TEST);}
+           ~Bindings(){glBindFramebuffer(GL_READ_FRAMEBUFFER,read);glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);glBindTexture(GL_TEXTURE_2D,tex);glBindBuffer(GL_PIXEL_UNPACK_BUFFER,unpack);if(scissor)glEnable(GL_SCISSOR_TEST);else glDisable(GL_SCISSOR_TEST);}
+          };
+          int poll(GLsync s){auto r=glClientWaitSync(s,0,0);if(r==GL_ALREADY_SIGNALED||r==GL_CONDITION_SATISFIED)return 1;if(r==GL_TIMEOUT_EXPIRED)return 0;return -1;}
+          // Unity render-thread event. Destination is owned by Unity. Temporary FBO names are context-local.
+          void render(int event){
+           std::lock_guard<std::mutex> lock(gate);
+           if(event==1){if(!active){unity=eglGetCurrentContext();display=eglGetCurrentDisplay();}return;}
+           if(event!=2||!active||failed||!destination||!produced)return;
+           if(eglGetCurrentContext()!=unity||eglGetCurrentDisplay()!=display){failed=true;return;}
+           int r=poll(produced);if(r<0){failed=true;return;}if(!r)return;
+           Bindings restore;glDisable(GL_SCISSOR_TEST);
+           GLuint f[2]={};glGenFramebuffers(2,f);
+           glBindFramebuffer(GL_READ_FRAMEBUFFER,f[0]);glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,staging,0);
+           glBindFramebuffer(GL_DRAW_FRAMEBUFFER,f[1]);glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,destination,0);
+           if(!f[0]||!f[1]||glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE||glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE)failed=true;
+           else {glBlitFramebuffer(0,0,dw,dh,0,0,dw,dh,GL_COLOR_BUFFER_BIT,GL_NEAREST);if(glGetError()!=GL_NO_ERROR)failed=true;}
+           glDeleteFramebuffers(2,f);
+           glDeleteSync(produced);produced=nullptr;
+           // Ensure worker cannot overwrite the shared staging texture while Unity reads it.
+           consumed=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);glFlush();
+           if(!consumed)failed=true;
+           if(!failed)++copies;
+          }
+          }
+          API void* ps2gpu_event(){return reinterpret_cast<void*>(&render);}
+          API int ps2gpu_ready(){std::lock_guard<std::mutex> l(gate);return !active&&unity!=EGL_NO_CONTEXT&&display!=EGL_NO_DISPLAY;}
+          API int ps2gpu_begin(uintptr_t tex,int w,int h){std::lock_guard<std::mutex> l(gate);if(active||!tex||w<1||h<1||unity==EGL_NO_CONTEXT||display==EGL_NO_DISPLAY)return 0;destination=static_cast<GLuint>(tex);dw=w;dh=h;failed=false;active=true;copies=0;return 1;}
+          API void* ps2gpu_context(){std::lock_guard<std::mutex> l(gate);return active?unity:EGL_NO_CONTEXT;}
+          API void* ps2gpu_display(){std::lock_guard<std::mutex> l(gate);return active?display:EGL_NO_DISPLAY;}
+          API uint64_t ps2gpu_copies(){std::lock_guard<std::mutex> l(gate);return copies;}
+          API int ps2gpu_failed(){std::lock_guard<std::mutex> l(gate);return failed?1:0;}
+          API void ps2gpu_discard(){std::lock_guard<std::mutex> l(gate);if(produced){glDeleteSync(produced);produced=nullptr;}}
+          API void ps2gpu_detach_destination(){std::lock_guard<std::mutex> l(gate);destination=0;}
+          // Worker thread, with a GLES context in the same share group. No CPU pixels are read.
+          API int ps2gpu_submit(unsigned source,int w,int h){
+           std::unique_lock<std::mutex> l(gate,std::try_to_lock);if(!l.owns_lock())return 0;
+           if(!active||failed||!destination||!source||w<1||h<1)return -1;
+           if(produced)return 0;
+           if(consumed){int r=poll(consumed);if(r<0){failed=true;return -1;}if(!r)return 0;glDeleteSync(consumed);consumed=nullptr;}
+           Bindings restore;glDisable(GL_SCISSOR_TEST);
+           if(!staging){glGenTextures(1,&staging);glBindTexture(GL_TEXTURE_2D,staging);glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,dw,dh,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);glGenFramebuffers(1,&producerFbo);glBindFramebuffer(GL_DRAW_FRAMEBUFFER,producerFbo);glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,staging,0);}
+           glBindFramebuffer(GL_READ_FRAMEBUFFER,source);glBindFramebuffer(GL_DRAW_FRAMEBUFFER,producerFbo);
+           if(!staging||!producerFbo||glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE||glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){failed=true;return -1;}
+           glBlitFramebuffer(0,0,w,h,0,0,dw,dh,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+           if(glGetError()!=GL_NO_ERROR){failed=true;return -1;}
+           produced=glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE,0);glFlush();if(!produced){failed=true;return -1;}return 1;
+          }
+          // Only on the worker while its shared context is current (or before any resources were created).
+          API void ps2gpu_end(){std::lock_guard<std::mutex> l(gate);active=false;destination=0;if(produced)glDeleteSync(produced);if(consumed)glDeleteSync(consumed);produced=consumed=nullptr;if(producerFbo)glDeleteFramebuffers(1,&producerFbo);if(staging)glDeleteTextures(1,&staging);staging=producerFbo=0;unity=EGL_NO_CONTEXT;display=EGL_NO_DISPLAY;}
+          CPP_V4
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang++" \
+            -std=c++17 -O3 -DNDEBUG -fPIC -shared -static-libstdc++ \
+            -Wl,-z,max-page-size=16384 -Wl,--no-undefined \
+            v4-shared-gpu.cpp -o artifacts-gpu/libps2gpu_v4.so -lEGL -lGLESv3
+          cp v4-shared-gpu.cpp artifacts-gpu/shared_gpu.cpp
+          readelf -lW artifacts-gpu/libps2gpu_v4.so | tee artifacts-gpu/elf-segments.txt
+          python3 - <<'PY_V4'
+          import subprocess
+          text=subprocess.check_output(['readelf','-lW','artifacts-gpu/libps2gpu_v4.so'],text=True)
+          loads=[l.split() for l in text.splitlines() if l.strip().startswith('LOAD ')]
+          assert loads and all(int(l[-1],16)>=16384 and (int(l[1],16)-int(l[2],16))%16384==0 for l in loads)
+          syms=subprocess.check_output(['readelf','--dyn-syms','-W','artifacts-gpu/libps2gpu_v4.so'],text=True)
+          for sym in ('event','ready','begin','context','display','submit','copies','failed','discard','detach_destination','end'):
+              assert 'ps2gpu_'+sym in syms, sym
+          PY_V4
+          (cd artifacts-gpu && sha256sum libps2gpu_v4.so > sha256.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Play_V4_GPU_ARM64_16KB
+          path: artifacts-gpu/
+          if-no-files-found: error
+      - name: Apply V4 source patches (matching Play revision)
+        run: |
+          python3 - <<'PY_V4'
+          #!/usr/bin/env python3
+          """Apply V4 patches to matching upstream Play! or supplied V3 source. Fail on mismatched source."""
+          from pathlib import Path
+          import sys
+          root=Path(sys.argv[1]) if len(sys.argv)>1 else Path('.')
+          def swap(s,old,new):
+              if s.count(old)!=1: raise RuntimeError('Unexpected source anchor: '+old[:100])
+              return s.replace(old,new,1)
+          p=root/'Source/ui_libretro/main_libretro.cpp'
+          s=p.read_text()
+          if 'ps2_v4_boot_error' not in s:
+              if 'play_ee_clock_percent' not in s:
+                  s=swap(s,'        {NULL, NULL},\n};','        {"play_ee_clock_percent", "EE Clock (restart game); 100|75|50"},\n        {NULL, NULL},\n};')
+                  s=swap(s,'\t\t\tm_virtualMachine->Resume();\n\t\t\tfirst_run = true;', '''            retro_variable clockVar = {"play_ee_clock_percent", nullptr};
+                      if(g_environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &clockVar) && clockVar.value)
+                      {
+                          int percent = std::atoi(clockVar.value);
+                          if(percent == 75) m_virtualMachine->SetEeFrequencyScale(3, 4);
+                          else if(percent == 50) m_virtualMachine->SetEeFrequencyScale(1, 2);
+                          else m_virtualMachine->SetEeFrequencyScale(1, 1);
+                      }
+          \t\t\tm_virtualMachine->Resume();
+          \t\t\tfirst_run = true;''')
+              s=swap(s,'static bool first_run = false;','''static bool first_run = false;
+          static std::string v4BootError;
+          extern "C" __attribute__((visibility("default"))) const char* ps2_v4_boot_error() { return v4BootError.c_str(); }
+          static void V4BootFailed(const char* message)
+          {
+              v4BootError = message;
+              retro_message msg = {v4BootError.c_str(), 300};
+              if(g_environ_cb) g_environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+          }'''.replace('static void V4BootFailed(const char* message)\n{\n    v4BootError = message;\n    retro_message msg = {v4BootError.c_str(), 300};\n    if(g_environ_cb) g_environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);\n}','static void V4BootFailed(const char* message);'))
+              s=swap(s,'retro_environment_t g_environ_cb;','''retro_environment_t g_environ_cb;
+          static void V4BootFailed(const char* message)
+          {
+              v4BootError = message;
+              retro_message msg = {v4BootError.c_str(), 300};
+              if(g_environ_cb) g_environ_cb(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+          }''')
+              s=swap(s,'#include <cstdlib>','#include <cstdlib>\n#include <exception>\n#include <string>')
+              s=swap(s,'\tcheckVarsUpdates();\n\n\tif(!first_run)','\tif(!v4BootError.empty()) return;\n\tcheckVarsUpdates();\n\n\tif(!first_run)')
+              s=swap(s,'\t\t\t// m_virtualMachine->Pause();\n\t\t\tm_virtualMachine->Reset();','\t\t\ttry {\n\t\t\t// m_virtualMachine->Pause();\n\t\t\tm_virtualMachine->Reset();')
+              s=swap(s,'\t\t\tCLog::GetInstance().Print(LOG_NAME, "%s\\n", "Start Game");','''\t\t\tCLog::GetInstance().Print(LOG_NAME, "%s\\n", "Start Game");
+                      } catch(const std::exception& e) { V4BootFailed(e.what()); return; }
+                        catch(...) { V4BootFailed("Unknown native PS2 boot failure"); return; }''')
+              s=swap(s,'\tfs::path filePath = info->path;','''    v4BootError.clear();
+              if(!info || !info->path || !*info->path) { V4BootFailed("No local game path"); return false; }
+          \tfs::path filePath = info->path;
+              auto type = BootableUtils::GetBootableType(filePath);
+              if(type != BootableUtils::PS2_DISC && type != BootableUtils::PS2_ELF)
+              {
+                  V4BootFailed("No bootable PS2 BOOT2/ELF found. Check disc integrity, format and platform (PS1 is unsupported).");
+                  return false;
+              }''')
+              s=swap(s,'\tg_environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &g_hw_render);','''    if(!g_environ_cb(RETRO_ENVIRONMENT_SET_HW_RENDER, &g_hw_render))
+              {
+                  V4BootFailed("Frontend rejected the requested hardware context");
+                  return false;
+              }''')
+              p.write_text(s)
+          # Count actual completed JIT compilations, not an architecture-only claim; do not instrument every executed block.
+          p=root/'Source/BasicBlock.cpp';s=p.read_text()
+          if 'ps2_v4_jit_blocks' not in s:
+              s='#include <atomic>\n#include <cstdint>\nstatic std::atomic<uint64_t> v4JitBlocks{0};\nextern "C" __attribute__((visibility("default"))) uint64_t ps2_v4_jit_blocks() { return v4JitBlocks.load(std::memory_order_relaxed); }\n'+s
+              s=swap(s,'\tm_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());','\tm_function = CMemoryFunction(stream.GetBuffer(), stream.GetSize());\n\tv4JitBlocks.fetch_add(1, std::memory_order_relaxed);')
+              p.write_text(s)
+          # Fix audio data race and redundant over-allocation. Swap buffers outside callback lock.
+          p=root/'Source/ui_libretro/SH_LibreAudio.cpp';s=p.read_text();h=root/'Source/ui_libretro/SH_LibreAudio.h';hs=h.read_text()
+          if 'v4AudioDrain' not in s:
+              s=swap(s,'std::mutex m_buffer_lock;','')
+              s=swap(s,'\tm_buffer.resize(sampleCount * sizeof(int16));\n\tmemcpy(m_buffer.data(), buffer, sampleCount * sizeof(int16));','\tm_buffer.resize(sampleCount);\n\tmemcpy(m_buffer.data(), buffer, sampleCount * sizeof(int16));')
+              s=swap(s,'''\tif(!m_buffer.empty())
+          \t{
+          \t\tstd::lock_guard<std::mutex> lock(m_buffer_lock);
+          \t\tif(g_set_audio_sample_batch_cb)
+          \t\t\tg_set_audio_sample_batch_cb(m_buffer.data(), m_buffer.size() / (2 * sizeof(int16)));
+          \t\tm_buffer.clear();
+          \t}''','''    {
+                  std::lock_guard<std::mutex> lock(m_buffer_lock);
+                  v4AudioDrain.swap(m_buffer);
+              }
+              if(!v4AudioDrain.empty() && g_set_audio_sample_batch_cb)
+                  g_set_audio_sample_batch_cb(v4AudioDrain.data(), v4AudioDrain.size() / 2);
+              v4AudioDrain.clear();''')
+              hs=swap(hs,'\tstd::vector<int16> m_buffer;','\tstd::vector<int16> m_buffer;\n\tstd::vector<int16> v4AudioDrain;')
+              p.write_text(s);h.write_text(hs)
+          print('V4 patch complete (boot validation, EE clock, JIT telemetry, audio handoff).')
+          PY_V4
+      - name: Build native ARM64 PS2 core
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          CMAKE="$ANDROID_HOME/cmake/$CMAKE_VERSION/bin"
+          "$CMAKE/cmake" -S . -B out-v4-arm64 -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$CMAKE/ninja" \
+            -DBUILD_LIBRETRO_CORE=yes -DBUILD_PLAY=off -DBUILD_TESTS=off \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 \
+            -DANDROID_STL=c++_static -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS_RELEASE='-O3 -DNDEBUG -mtune=cortex-a78' \
+            -DCMAKE_CXX_FLAGS_RELEASE='-O3 -DNDEBUG -mtune=cortex-a78' \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS='-Wl,-z,max-page-size=16384'
+          "$CMAKE/cmake" --build out-v4-arm64 --target play_libretro --parallel 2
+          mkdir -p artifacts-core
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded \
+            -o artifacts-core/libplay_libretro.so out-v4-arm64/Source/ui_libretro/play_libretro_android.so
+          git diff -- Source > artifacts-core/v4-source.patch
+          git rev-parse HEAD > artifacts-core/source-commit.txt
+          git submodule status --recursive > artifacts-core/submodules.txt
+          readelf -lW artifacts-core/libplay_libretro.so | tee artifacts-core/elf-segments.txt
+          python3 - <<'PY_V4'
+          import subprocess
+          text=subprocess.check_output(['readelf','-lW','artifacts-core/libplay_libretro.so'],text=True)
+          loads=[l.split() for l in text.splitlines() if l.strip().startswith('LOAD ')]
+          assert loads and all(int(l[-1],16)>=16384 and (int(l[1],16)-int(l[2],16))%16384==0 for l in loads), '16 KB ELF alignment failed'
+          syms=subprocess.check_output(['readelf','--dyn-syms','-W','artifacts-core/libplay_libretro.so'],text=True)
+          for sym in ('retro_run','retro_load_game','ps2_v4_boot_error','ps2_v4_jit_blocks','_ZN9Framework7CJavaVM9SetJavaVMEP7_JavaVM'):
+              assert sym in syms, sym
+          PY_V4
+          strings artifacts-core/libplay_libretro.so | grep -Fx 'play_ee_clock_percent'
+          (cd artifacts-core && sha256sum libplay_libretro.so > sha256.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Play_V4_Core_ARM64_16KB
+          path: artifacts-core/
+          if-no-files-found: error
